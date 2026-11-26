@@ -56,12 +56,42 @@
     <p>Search for something above to add your first title.</p>
   </div>
   <footer class="backup">
-    <span class="muted">Backup &amp; move your list between devices:</span>
-    <button type="button" id="exportBtn">Export list</button>
-    <button type="button" id="importBtn">Import list</button>
-    <input type="file" id="importFile" accept=".json,application/json" hidden>
+    <div class="sync-row">
+      <button type="button" id="syncBtn">⟳ Sync</button>
+      <span id="syncStatus" class="sync-status" data-kind="off">Sync is off</span>
+    </div>
+    <div class="sync-row">
+      <span class="muted">Backup file:</span>
+      <button type="button" id="exportBtn">Export list</button>
+      <button type="button" id="importBtn">Import list</button>
+      <input type="file" id="importFile" accept=".json,application/json" hidden>
+    </div>
   </footer>
 </main>
+
+<dialog id="syncDlg">
+  <form method="dialog" id="syncForm">
+    <h2>Sync between devices</h2>
+    <p class="muted">Your list is shared through a <b>private</b> GitHub repository that only you can see.
+      Set this up once on each device (your PC and your phone) with the same repository.</p>
+    <label class="field"><span>Repository</span>
+      <input id="syncRepo" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="yourname/my-rankings-data">
+    </label>
+    <label class="field"><span>Access token</span>
+      <input id="syncToken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+    </label>
+    <p class="muted small">Don't have one?
+      <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Make a token on GitHub</a>:
+      give it access to only this repository, with <b>Contents: Read and write</b>.</p>
+    <p id="syncMsg" class="sync-msg" role="status"></p>
+    <div class="ed-actions">
+      <button type="button" id="syncOff" class="danger">Turn off sync</button>
+      <span class="spacer"></span>
+      <button type="button" id="syncCancel">Cancel</button>
+      <button type="submit" class="primary">Connect</button>
+    </div>
+  </form>
+</dialog>
 
 <dialog id="importDlg">
   <h2>Import list</h2>

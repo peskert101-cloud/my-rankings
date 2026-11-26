@@ -4,7 +4,11 @@ const TYPE_LABEL = { movie: 'Movie', show: 'Show', anime: 'Anime', game: 'Game' 
 const GROUP_LABEL = { movie: 'Movies', show: 'Shows', anime: 'Anime', game: 'Games' };
 const $ = (id) => document.getElementById(id);
 
-const state = { items: [], filter: 'all', sort: 'rank' };
+// deleted: id → when it was removed; orderUpdatedAt: when the ranking order last changed.
+// Both exist so two devices can merge their lists without losing edits (see sync below).
+const state = { items: [], deleted: {}, orderUpdatedAt: '', filter: 'all', sort: 'rank' };
+const nowIso = () => new Date().toISOString();
+const touchOrder = () => { state.orderUpdatedAt = nowIso(); };
 
 // ---------- helpers ----------
 function esc(s) {
@@ -61,24 +65,49 @@ function cleanItem(raw) {
   };
 }
 
+// Same rules as cleanDeleted() in server.js. Tombstones older than a year are dropped.
+function cleanDeleted(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  const cutoff = new Date(Date.now() - 365 * 864e5).toISOString();
+  for (const [id, t] of Object.entries(raw).slice(0, 20000)) {
+    if (typeof t === 'string' && id.length <= 200 && t.length <= 40 && t > cutoff) out[id] = t;
+  }
+  return out;
+}
+
+function setData(data) {
+  state.items = (data.items || []).map(cleanItem).filter(Boolean);
+  state.deleted = cleanDeleted(data.deleted);
+  state.orderUpdatedAt = typeof data.orderUpdatedAt === 'string' ? data.orderUpdatedAt.slice(0, 40) : '';
+}
+const dataPayload = () => ({ items: state.items, deleted: state.deleted, orderUpdatedAt: state.orderUpdatedAt });
+
 async function load() {
   if (STANDALONE) {
     try {
-      state.items = (JSON.parse(localStorage.getItem(STORE_KEY) || '{}').items || []).map(cleanItem).filter(Boolean);
+      setData(JSON.parse(localStorage.getItem(STORE_KEY) || '{}'));
     } catch {
-      state.items = [];
+      setData({});
     }
     navigator.storage?.persist?.(); // ask the browser not to clear the list when space runs low
   } else {
     const res = await fetch('/api/list');
-    state.items = (await res.json()).items || [];
+    setData(await res.json());
   }
   render();
+  syncNow();
+}
+
+// Save on this device, then (if sync is on) send the change to the other devices.
+function save() {
+  persistLocal();
+  scheduleSync();
 }
 
 let saveChain = Promise.resolve();
-function save() {
-  const snapshot = JSON.stringify({ items: state.items });
+function persistLocal() {
+  const snapshot = JSON.stringify(dataPayload());
   if (STANDALONE) {
     try {
       localStorage.setItem(STORE_KEY, snapshot);
@@ -197,6 +226,7 @@ $('list').addEventListener('drop', (e) => {
   let to = state.items.findIndex((i) => i.id === row.dataset.id);
   if (!before) to += 1;
   state.items.splice(to, 0, moved);
+  touchOrder();
   render();
   save();
 });
@@ -490,6 +520,8 @@ $('editForm').addEventListener('submit', async () => {
     item.addedAt = item.updatedAt;
     const index = await placeByDuels(item, state.items);
     state.items.splice(index ?? state.items.length, 0, item);
+    delete state.deleted[item.id];
+    touchOrder();
     toast(`Added “${item.title}” at #${state.items.indexOf(item) + 1}`);
   } else {
     const from = state.items.indexOf(item);
@@ -497,6 +529,7 @@ $('editForm').addEventListener('submit', async () => {
     if (to !== from) {
       state.items.splice(from, 1);
       state.items.splice(to, 0, item);
+      touchOrder();
       toast(`Saved · moved to #${to + 1}`);
     } else {
       toast('Saved');
@@ -510,6 +543,7 @@ $('edRemove').addEventListener('click', () => {
   const { item } = editing;
   if (!confirm(`Remove “${item.title}” from your list?`)) return;
   state.items = state.items.filter((i) => i !== item);
+  state.deleted[item.id] = nowIso();
   $('editor').close();
   render();
   save();
@@ -526,6 +560,7 @@ $('edRerank').addEventListener('click', async () => {
   if (index === null) { render(); save(); return; } // cancelled: keep old spot, keep edits
   others.splice(index, 0, item);
   state.items = others;
+  touchOrder();
   render();
   save();
   const now = index + 1;
@@ -575,6 +610,259 @@ function placeByDuels(item, others) {
   });
 }
 
+// ---------- sync between devices (a file in the user's own private GitHub repository) ----------
+// Each device keeps its own copy and merges with the shared file:
+//  • an item's newest edit wins (updatedAt);
+//  • a removal wins over edits made before it (deleted tombstones);
+//  • the ranking order comes from whichever device re-ordered last, and titles
+//    that only the other device has are slotted in next to their old neighbours.
+const SYNC_KEY = 'myRankings.sync';
+const SYNC_FILE = 'rankings.json';
+const DEFAULT_SYNC_REPO = 'peskert101-cloud/my-rankings-data';
+const GH_API = window.RANKINGS_GH_API || 'https://api.github.com'; // overridable only for testing
+let syncCfg = null;
+try { syncCfg = JSON.parse(localStorage.getItem(SYNC_KEY) || 'null'); } catch { syncCfg = null; }
+let syncTimer = null;
+let syncRunning = false;
+let syncAgain = false;
+
+const later = (a, b) => ((a || '') > (b || '') ? a : b) || '';
+// newer edit wins; on an exact tie the larger id wins, so every device picks the same one
+const newer = (x, y) => ((x.updatedAt || '') !== (y.updatedAt || '') ? (x.updatedAt || '') > (y.updatedAt || '') : x.id > y.id);
+
+function mergeLists(a, b) {
+  const deleted = { ...a.deleted };
+  for (const [id, t] of Object.entries(b.deleted || {})) deleted[id] = later(deleted[id], t);
+
+  const byId = new Map();
+  for (const it of [...a.items, ...b.items]) {
+    const cur = byId.get(it.id);
+    if (!cur || newer(it, cur)) byId.set(it.id, it);
+  }
+  for (const [id, it] of byId) if (deleted[id] && deleted[id] >= (it.updatedAt || '')) byId.delete(id);
+
+  // the same title added separately on two devices → keep one copy
+  const byKey = new Map();
+  const remap = {};
+  for (const it of [...byId.values()]) {
+    if (!it.key) continue;
+    const other = byKey.get(it.key);
+    if (!other) { byKey.set(it.key, it); continue; }
+    const [keep, drop] = newer(it, other) ? [it, other] : [other, it];
+    byKey.set(it.key, keep);
+    byId.delete(drop.id);
+    remap[drop.id] = keep.id;
+    deleted[drop.id] = later(nowIso(), drop.updatedAt);
+  }
+
+  const aNewer = (a.orderUpdatedAt || '') >= (b.orderUpdatedAt || '');
+  const [primary, secondary] = aNewer ? [a, b] : [b, a];
+  const ids = (list) => list.items.map((i) => remap[i.id] || i.id);
+  const order = [];
+  for (const id of ids(primary)) if (byId.has(id) && !order.includes(id)) order.push(id);
+  const sec = ids(secondary);
+  sec.forEach((id, idx) => {
+    if (!byId.has(id) || order.includes(id)) return;
+    let pos = 0;
+    for (let j = idx - 1; j >= 0; j--) {
+      const k = order.indexOf(sec[j]);
+      if (k >= 0) { pos = k + 1; break; }
+    }
+    order.splice(pos, 0, id);
+  });
+
+  return {
+    items: order.map((id) => {
+      const it = byId.get(id);
+      return remap[it.partOfId] ? { ...it, partOfId: remap[it.partOfId] } : it;
+    }),
+    deleted: cleanDeleted(deleted),
+    orderUpdatedAt: later(a.orderUpdatedAt, b.orderUpdatedAt),
+  };
+}
+
+function sameData(x, y) {
+  const canon = (d) => JSON.stringify([
+    d.orderUpdatedAt || '',
+    Object.keys(d.deleted || {}).sort().map((k) => [k, d.deleted[k]]),
+    d.items,
+  ]);
+  return canon(x) === canon(y);
+}
+
+function b64encode(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+function b64decode(b64) {
+  const bin = atob(b64.replace(/\s/g, ''));
+  return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+}
+
+function ghFetch(url, token, init = {}) {
+  return fetch(url, {
+    ...init,
+    cache: 'no-store',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      ...(init.headers || {}),
+    },
+  });
+}
+const fileUrl = () => `${GH_API}/repos/${syncCfg.repo}/contents/${SYNC_FILE}`;
+
+async function syncFailure(res) {
+  let detail = '';
+  try { detail = (await res.json()).message || ''; } catch { /* ignore */ }
+  if (res.status === 401) return new Error('GitHub no longer accepts the token (it may have expired). Open Sync and paste a new one.');
+  if (res.status === 403) return new Error('The token isn\'t allowed to change the repository. It needs "Contents: Read and write".');
+  if (res.status === 404) return new Error('Can\'t find the sync repository. Open Sync and check its name and the token\'s access.');
+  return new Error(`GitHub answered ${res.status}${detail ? `: ${detail}` : ''}`);
+}
+
+async function pullRemote() {
+  const res = await ghFetch(fileUrl(), syncCfg.token);
+  if (res.status === 404) {
+    // file not there yet is fine; repository not there (or no access) is not
+    const repo = await ghFetch(`${GH_API}/repos/${syncCfg.repo}`, syncCfg.token);
+    if (repo.ok) return { sha: null, data: null };
+    throw await syncFailure(repo);
+  }
+  if (!res.ok) throw await syncFailure(res);
+  const meta = await res.json();
+  let text;
+  if (meta.content) text = b64decode(meta.content);
+  else { // files over 1 MB come without inline content
+    const raw = await ghFetch(fileUrl(), syncCfg.token, { headers: { Accept: 'application/vnd.github.raw' } });
+    if (!raw.ok) throw await syncFailure(raw);
+    text = await raw.text();
+  }
+  const parsed = JSON.parse(text);
+  return {
+    sha: meta.sha,
+    data: {
+      items: (parsed.items || []).map(cleanItem).filter(Boolean),
+      deleted: cleanDeleted(parsed.deleted),
+      orderUpdatedAt: typeof parsed.orderUpdatedAt === 'string' ? parsed.orderUpdatedAt : '',
+    },
+  };
+}
+
+const dialogOpen = () => !!document.querySelector('dialog[open]');
+
+function setSyncStatus(kind, text) {
+  const el = $('syncStatus');
+  el.dataset.kind = kind;
+  el.textContent = text;
+}
+
+function showSyncedStatus() {
+  if (!syncCfg) return setSyncStatus('off', 'Sync is off');
+  if (!syncCfg.lastSync) return setSyncStatus('idle', 'Sync is on');
+  const mins = Math.round((Date.now() - new Date(syncCfg.lastSync)) / 60000);
+  setSyncStatus('ok', mins < 1 ? 'Synced just now' : mins < 60 ? `Synced ${mins} min ago` : `Synced ${new Date(syncCfg.lastSync).toLocaleString()}`);
+}
+
+function scheduleSync(delay = 1500) {
+  if (!syncCfg) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncNow, delay);
+}
+
+async function syncNow() {
+  if (!syncCfg) return showSyncedStatus();
+  if (syncRunning) { syncAgain = true; return; }
+  // don't swap the list out from under an open editor; try again once it's closed
+  if (dialogOpen()) return scheduleSync(3000);
+  if (!navigator.onLine) return setSyncStatus('wait', 'Offline — will sync when back online');
+  syncRunning = true;
+  setSyncStatus('busy', 'Syncing…');
+  try {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const { sha, data } = await pullRemote();
+      if (dialogOpen()) { syncAgain = true; break; }
+      const merged = data ? mergeLists(dataPayload(), data) : dataPayload();
+      if (!sameData(merged, dataPayload())) {
+        setData(merged);
+        render();
+        persistLocal();
+      }
+      if (data && sameData(merged, data)) break; // shared copy already up to date
+      const body = JSON.stringify({ app: 'my-rankings', version: 2, savedAt: nowIso(), savedBy: STANDALONE ? 'phone' : 'PC', ...dataPayload() }, null, 1);
+      const put = await ghFetch(fileUrl(), syncCfg.token, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: `Sync from ${STANDALONE ? 'phone' : 'PC'}`, content: b64encode(body), ...(sha ? { sha } : {}) }),
+      });
+      if (put.ok) break;
+      if (put.status === 409 || put.status === 422) continue; // another device saved first — merge again
+      throw await syncFailure(put);
+    }
+    syncCfg.lastSync = nowIso();
+    localStorage.setItem(SYNC_KEY, JSON.stringify(syncCfg));
+    showSyncedStatus();
+  } catch (e) {
+    console.error(e);
+    setSyncStatus('error', e instanceof TypeError ? 'Couldn\'t reach GitHub — will try again' : e.message);
+  } finally {
+    syncRunning = false;
+    if (syncAgain) { syncAgain = false; scheduleSync(2000); }
+  }
+}
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden) syncNow(); });
+window.addEventListener('online', () => syncNow());
+setInterval(() => { if (!document.hidden) syncNow(); }, 2 * 60 * 1000);
+setInterval(() => { if (syncCfg && !syncRunning && $('syncStatus').dataset.kind === 'ok') showSyncedStatus(); }, 30 * 1000);
+
+// settings dialog
+$('syncBtn').addEventListener('click', () => {
+  $('syncRepo').value = syncCfg?.repo || DEFAULT_SYNC_REPO;
+  $('syncToken').value = '';
+  $('syncToken').placeholder = syncCfg ? 'Saved — leave empty to keep it' : 'github_pat_…';
+  $('syncToken').required = !syncCfg;
+  $('syncOff').hidden = !syncCfg;
+  $('syncMsg').textContent = '';
+  $('syncDlg').showModal();
+});
+$('syncCancel').addEventListener('click', () => $('syncDlg').close());
+$('syncOff').addEventListener('click', () => {
+  syncCfg = null;
+  localStorage.removeItem(SYNC_KEY);
+  $('syncDlg').close();
+  showSyncedStatus();
+  toast('Sync turned off on this device');
+});
+$('syncForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const repo = $('syncRepo').value.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '');
+  const token = $('syncToken').value.trim() || syncCfg?.token || '';
+  const msg = $('syncMsg');
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { msg.textContent = 'Repository should look like yourname/my-rankings-data.'; return; }
+  if (!token) { msg.textContent = 'Paste your access token.'; return; }
+  msg.textContent = 'Checking with GitHub…';
+  try {
+    const res = await ghFetch(`${GH_API}/repos/${repo}`, token);
+    if (res.status === 401) throw new Error('GitHub didn\'t accept that token. Make sure you copied all of it.');
+    if (res.status === 404) throw new Error('Can\'t see that repository with this token. Check the name, and that the token was given access to it.');
+    if (!res.ok) throw new Error(`GitHub answered ${res.status}.`);
+    const info = await res.json();
+    if (!info.private) throw new Error('That repository is public, so anyone could read your list. Make it private on GitHub first.');
+  } catch (err) {
+    msg.textContent = err instanceof TypeError ? 'Couldn\'t reach GitHub. Check your internet connection.' : err.message;
+    return;
+  }
+  syncCfg = { repo, token, lastSync: '' };
+  localStorage.setItem(SYNC_KEY, JSON.stringify(syncCfg));
+  $('syncDlg').close();
+  toast('Sync is on');
+  syncNow();
+});
+
 // ---------- export / import ----------
 $('exportBtn').addEventListener('click', async () => {
   const json = JSON.stringify({ app: 'my-rankings', version: 1, exportedAt: new Date().toISOString(), items: state.items }, null, 2);
@@ -621,6 +909,8 @@ $('importMerge').addEventListener('click', () => {
   const have = new Set(state.items.flatMap((i) => [i.id, i.key].filter(Boolean)));
   const fresh = pendingImport.filter((i) => !have.has(i.id) && !(i.key && have.has(i.key)));
   state.items.push(...fresh);
+  fresh.forEach((i) => delete state.deleted[i.id]);
+  touchOrder();
   $('importDlg').close();
   render();
   save();
@@ -628,7 +918,12 @@ $('importMerge').addEventListener('click', () => {
 });
 $('importReplace').addEventListener('click', () => {
   if (!confirm(`Replace your ${state.items.length} titles with the ${pendingImport.length} from the file?`)) return;
+  const keep = new Set(pendingImport.map((i) => i.id));
+  const t = nowIso();
+  state.items.forEach((i) => { if (!keep.has(i.id)) state.deleted[i.id] = t; });
+  pendingImport.forEach((i) => delete state.deleted[i.id]);
   state.items = pendingImport;
+  touchOrder();
   $('importDlg').close();
   render();
   save();
