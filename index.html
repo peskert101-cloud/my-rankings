@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>My Rankings</title>
+<meta name="theme-color" content="#121318">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="My Rankings">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<script>window.RANKINGS_STANDALONE = true;</script>
+<link rel="icon" type="image/png" href="icon.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="top">
+  <h1>My Rankings</h1>
+  <div class="search-wrap">
+    <div class="search-row">
+      <input id="q" type="search" placeholder="Look up a movie, show, anime or game…" autocomplete="off" aria-label="Search titles">
+      <select id="qtype" aria-label="Search in">
+        <option value="all">Everything</option>
+        <option value="movie">Movies</option>
+        <option value="show">Shows</option>
+        <option value="anime">Anime</option>
+        <option value="game">Games</option>
+      </select>
+    </div>
+    <div id="results" class="results" hidden></div>
+  </div>
+</header>
+
+<main>
+  <div class="toolbar">
+    <div class="chips" id="filters" role="tablist" aria-label="Filter list">
+      <button data-f="all" class="chip on">All</button>
+      <button data-f="movie" class="chip">Movies</button>
+      <button data-f="show" class="chip">Shows</button>
+      <button data-f="anime" class="chip">Anime</button>
+      <button data-f="game" class="chip">Games</button>
+    </div>
+    <label class="sort">Sort by
+      <select id="sort">
+        <option value="rank">My ranking</option>
+        <option value="score">Score (0–10)</option>
+      </select>
+    </label>
+  </div>
+  <p class="hint" id="hint">Drag rows to re-order. Click a row to edit its score and notes.</p>
+  <ol id="list" class="list"></ol>
+  <div id="empty" class="empty" hidden>
+    <p>Your list is empty.</p>
+    <p>Search for something above to add your first title.</p>
+  </div>
+  <footer class="backup">
+    <span class="muted">Backup &amp; move your list between devices:</span>
+    <button type="button" id="exportBtn">Export list</button>
+    <button type="button" id="importBtn">Import list</button>
+    <input type="file" id="importFile" accept=".json,application/json" hidden>
+  </footer>
+</main>
+
+<dialog id="importDlg">
+  <h2>Import list</h2>
+  <p id="importInfo" class="muted"></p>
+  <div class="ed-actions">
+    <button type="button" id="importMerge" class="primary">Add the ones I don't have</button>
+    <button type="button" id="importReplace" class="danger">Replace my whole list</button>
+    <span class="spacer"></span>
+    <button type="button" id="importCancel">Cancel</button>
+  </div>
+</dialog>
+
+<!-- detail / add editor -->
+<dialog id="editor">
+  <form method="dialog" id="editForm">
+    <div class="ed-head">
+      <img id="edImg" alt="">
+      <div>
+        <span id="edType" class="badge"></span>
+        <h2 id="edTitle"></h2>
+        <p id="edSub" class="muted"></p>
+        <p id="edRank" class="muted"></p>
+      </div>
+    </div>
+    <div class="field">
+      <span>Type</span>
+      <div class="seg" id="edTypeSeg" role="radiogroup" aria-label="Type">
+        <button type="button" data-t="movie" data-type="movie">Movie</button>
+        <button type="button" data-t="show" data-type="show">Show</button>
+        <button type="button" data-t="anime" data-type="anime">Anime</button>
+        <button type="button" data-t="game" data-type="game">Game</button>
+      </div>
+    </div>
+    <label class="field">
+      <span>Part of <span class="muted">(optional — e.g. the show or series this belongs to)</span></span>
+      <input id="edPartOf" list="partOfList" maxlength="300" placeholder="Start typing a title from your list, or any name">
+      <datalist id="partOfList"></datalist>
+    </label>
+    <label class="field">
+      <span>Score <output id="edScoreOut">–</output><span class="muted"> / 10</span></span>
+      <div class="score-row">
+        <input id="edScore" type="range" min="0" max="10" step="0.5" value="5">
+        <button type="button" id="edClearScore" class="link">No score</button>
+      </div>
+    </label>
+    <label class="field">
+      <span>Your thoughts</span>
+      <textarea id="edDesc" rows="6" placeholder="What did you think of it?"></textarea>
+    </label>
+    <div class="ed-actions">
+      <button type="button" id="edRemove" class="danger">Remove</button>
+      <button type="button" id="edRerank">Re-rank by comparing</button>
+      <label class="pos" id="edPosWrap">Rank #<input id="edPos" type="number" inputmode="numeric"></label>
+      <span class="spacer"></span>
+      <button type="button" id="edCancel">Cancel</button>
+      <button type="submit" id="edSave" class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- head-to-head placement -->
+<dialog id="duel">
+  <h2>Which do you like more?</h2>
+  <p class="muted" id="duelProgress"></p>
+  <div class="duel-cards">
+    <button type="button" class="duel-card" id="duelA"></button>
+    <span class="vs">vs</span>
+    <button type="button" class="duel-card" id="duelB"></button>
+  </div>
+  <div class="ed-actions">
+    <button type="button" id="duelTop">Put at #1</button>
+    <button type="button" id="duelBottom">Put at the bottom</button>
+  </div>
+</dialog>
+
+<!-- manual add -->
+<dialog id="manual">
+  <form method="dialog" id="manualForm">
+    <h2>Add it yourself</h2>
+    <label class="field"><span>Title</span><input id="mTitle" required maxlength="300"></label>
+    <div class="two">
+      <label class="field"><span>Type</span>
+        <select id="mType">
+          <option value="movie">Movie</option>
+          <option value="show">Show</option>
+          <option value="anime">Anime</option>
+          <option value="game">Game</option>
+        </select>
+      </label>
+      <label class="field"><span>Year</span><input id="mYear" maxlength="10" inputmode="numeric"></label>
+    </div>
+    <div class="ed-actions">
+      <span class="spacer"></span>
+      <button type="button" id="mCancel">Cancel</button>
+      <button type="submit" class="primary">Next</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" hidden></div>
+<script src="app.js"></script>
+<script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');</script>
+</body>
+</html>
