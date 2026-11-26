@@ -78,7 +78,10 @@
       <input id="syncRepo" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="yourname/my-rankings-data">
     </label>
     <label class="field"><span>Access token</span>
-      <input id="syncToken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <div class="token-row">
+        <input id="syncToken" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <button type="button" id="syncShowToken">Show</button>
+      </div>
     </label>
     <p class="muted small">Don't have one?
       <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Make a token on GitHub</a>:

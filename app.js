@@ -819,8 +819,32 @@ window.addEventListener('online', () => syncNow());
 setInterval(() => { if (!document.hidden) syncNow(); }, 2 * 60 * 1000);
 setInterval(() => { if (syncCfg && !syncRunning && $('syncStatus').dataset.kind === 'ok') showSyncedStatus(); }, 30 * 1000);
 
+// Catch pasted text that can't be a GitHub token before sending it (fetch rejects
+// non-Latin-1 characters with a TypeError that would otherwise look like "offline").
+function tokenProblem(token) {
+  if (/[^\x21-\x7e]/.test(token)) {
+    return 'That has characters a GitHub token never contains. Copy the token again from GitHub (it starts with github_pat_).';
+  }
+  if (!/^(github_pat_|ghp_)/.test(token)) {
+    return `That doesn't look like a GitHub token — it should start with github_pat_ and be about 90 characters long (this is ${token.length}). ` +
+      'You may have copied the token\'s name instead of the token itself.';
+  }
+  if (token.startsWith('github_pat_') && token.length < 80) {
+    return `That token looks cut short (${token.length} characters; a full one is about 93). Copy the whole thing again.`;
+  }
+  return '';
+}
+
+$('syncShowToken').addEventListener('click', () => {
+  const f = $('syncToken');
+  f.type = f.type === 'password' ? 'text' : 'password';
+  $('syncShowToken').textContent = f.type === 'password' ? 'Show' : 'Hide';
+});
+
 // settings dialog
 $('syncBtn').addEventListener('click', () => {
+  $('syncToken').type = 'password';
+  $('syncShowToken').textContent = 'Show';
   $('syncRepo').value = syncCfg?.repo || DEFAULT_SYNC_REPO;
   $('syncToken').value = '';
   $('syncToken').placeholder = syncCfg ? 'Saved — leave empty to keep it' : 'github_pat_…';
@@ -840,10 +864,13 @@ $('syncOff').addEventListener('click', () => {
 $('syncForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const repo = $('syncRepo').value.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '');
-  const token = $('syncToken').value.trim() || syncCfg?.token || '';
+  const typed = $('syncToken').value.replace(/\s+/g, ''); // copied tokens often pick up spaces or line breaks
+  const token = typed || syncCfg?.token || '';
   const msg = $('syncMsg');
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { msg.textContent = 'Repository should look like yourname/my-rankings-data.'; return; }
   if (!token) { msg.textContent = 'Paste your access token.'; return; }
+  const problem = tokenProblem(token);
+  if (problem) { msg.textContent = problem; return; }
   msg.textContent = 'Checking with GitHub…';
   try {
     const res = await ghFetch(`${GH_API}/repos/${repo}`, token);
